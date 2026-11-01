@@ -15,8 +15,9 @@ LabelMe JSON  ──→  Pixel Mask PNG   (json2mask)
 支持的数据集操作：
 
 ```
-多数据集合并  ──→  完整 YOLO 数据集  (merge-yolo)
-多数据集合并  ──→  完整 VOC 数据集   (merge-voc)
+多分集合并    ──→  完整 YOLO 数据集  (merge-yolo)
+多分集合并    ──→  完整 VOC 数据集   (merge-voc)
+多类别数据集合并 ──→  多类别 YOLO 数据集 (merge-datasets)
 YOLO 数据集重命名（图片 + 标注同步）  (rename-yolo)
 按目标裁剪数据集为统一尺寸小图       (crop-dataset)
 ```
@@ -34,6 +35,7 @@ YOLO 数据集重命名（图片 + 标注同步）  (rename-yolo)
   - [dstool json2mask](#dstool-json2mask)
   - [dstool merge-yolo](#dstool-merge-yolo)
   - [dstool merge-voc](#dstool-merge-voc)
+  - [dstool merge-datasets](#dstool-merge-datasets)
   - [dstool rename-yolo](#dstool-rename-yolo)
   - [dstool crop-dataset](#dstool-crop-dataset)
 - [LabelMe JSON 输入格式](#labelme-json-输入格式)
@@ -123,6 +125,7 @@ dstool voc2yolo  -src ./VOC2007  -output ./YOLO_dataset
 dstool json2mask -src ./labels   -output ./masks
 dstool merge-yolo -train ./train_set -val ./val_set -test ./test_set -output ./full_yolo
 dstool merge-voc  -train ./train_voc -val ./val_voc -test ./test_voc -output ./full_voc
+dstool merge-datasets -src ./cat_set ./dog_set ./bird_set -output ./merged
 dstool rename-yolo -src ./full_yolo -prefix six-axis -inplace
 
 # 交互模式（适合不熟悉命令行的用户）
@@ -425,6 +428,79 @@ full_voc/
   [test] 20 个 XML, 20 张图片
 
 [OK] 合并完成！数据集已保存至: /home/user/full_voc
+```
+
+---
+
+### dstool merge-datasets
+
+将**多个类别不同**的 YOLO 数据集合并为一个多类别数据集（仅支持 YOLO 格式）。
+
+与 `merge-yolo`（合并同一数据集的 train/val/test 分集）不同，本命令做的是**类别并集**：
+
+- 同名类别映射到同一个输出 class_id，例如两个数据集都有 `person`，合并后仍是同一类；
+- 不同名类别统一重新编号，输出 `classes.txt` 按名称排序；
+- 每个数据集自己的 train/val/test 分集保留，没有分集结构的数据集归入 `train`；
+- 同一分集内图片主干名冲突时，后来者改名为 `<数据集名>_<原名>`，标注文件同步改名并重映射 class_id。
+
+```bash
+# 参数模式
+dstool merge-datasets -src ./cat_set ./dog_set ./bird_set -output ./merged
+
+# 也可以重复 -src
+dstool merge-datasets -src ./cat_set -src ./dog_set -output ./merged
+
+# 无参数进入交互模式
+dstool merge-datasets
+```
+
+交互模式下按提示逐个输入数据集路径（可一行输入多个，用英文逗号分隔），留空结束，再输入输出路径。
+
+**类别来源**（按优先级）：
+
+1. 数据集根目录的 `classes.txt`
+2. `data.yaml` / `dataset.yaml` 中的 `names` 字段（支持 `- cat` 列表与 `0: cat` 映射）
+3. 从标注文件推断，并生成 `<数据集名>__class_<id>`
+
+缺少类别名时会生成带数据集前缀的名字，避免把两个数据集的 `class_0` 误当成同一类；建议为每个数据集补齐 `classes.txt`。
+
+**图片重名处理**：
+
+同一输出分集内，图片按主干名（不含扩展名，忽略大小写）判重。第一个保留原名，后来者加数据集前缀；若仍冲突则继续加 `_2`、`_3`。标注 txt 与图片同名，冲突时一起改名，保证图片与标注一一对应。
+
+**分集识别**：
+
+支持 `images/train`、`train/images` 与单层 `images/` 三种结构。`valid` / `validation` 归入 `val`，`testing` 归入 `test`；其他分集名原样保留（`dataset.yaml` 中以注释提示，Ultralytics 不会自动识别）。
+
+**输出结构**：
+
+```
+merged/
+├── images/
+│   ├── train/
+│   └── val/
+├── labels/
+│   ├── train/
+│   └── val/
+├── classes.txt          # 合并后的全部类别
+├── dataset.yaml         # YOLO 配置文件（nc / names）
+└── merge_map.txt        # 类别映射、重命名与统计
+```
+
+输出目录必须不存在或为空，避免旧文件混入训练数据。
+
+**终端输出示例**：
+
+```
+  [cat_set] 120 张图片, 类别来源: classes.txt
+  [dog_set] 80 张图片, 类别来源: classes.txt
+合并类别 (2 类): cat, dog
+
+开始复制 200 张图片 ...
+  [train] 170 张图片, 170 个标注, 3 个重命名
+  [val] 30 张图片, 30 个标注
+
+[OK] 合并完成！数据集已保存至: /home/user/merged
 ```
 
 ---
@@ -816,7 +892,17 @@ done
 echo "全部完成！"
 ```
 
-### 场景 5：合并多个 YOLO 数据集
+### 场景 5：合并多个不同类别的 YOLO 数据集
+
+把分别标注了猫、狗、鸟的三个数据集合成一个多类别数据集：
+
+```bash
+dstool merge-datasets -src ./cat_set ./dog_set ./bird_set -output ./merged_multiclass
+```
+
+合并后 `merged_multiclass/classes.txt` 会包含全部类别，各数据集中编号不同的同名类别会自动对齐。如果三个数据集的图片都叫 `0001.jpg`，后来者会自动改名为 `dog_set_0001.jpg`、`bird_set_0001.jpg`，不会互相覆盖；`merge_map.txt` 里可以核对全部改名结果。
+
+### 场景 6：合并多个 YOLO 数据集
 
 ```bash
 # 将训练/验证/测试三个独立数据集合并为一个
@@ -826,14 +912,14 @@ dstool merge-yolo -train ./yolo_train -val ./yolo_val -test ./yolo_test -output 
 # 例如：目录结构为 photos/ 和 txt_ann/ 也能被自动识别
 ```
 
-### 场景 6：合并多个 VOC 数据集
+### 场景 7：合并多个 VOC 数据集
 
 ```bash
 # 将多个 VOC 标注的子集合并
 dstool merge-voc -train ./voc_part1 -val ./voc_part2 -test ./voc_part3 -output ./voc_full
 ```
 
-### 场景 7：标注完成后统一重排图片编号
+### 场景 8：标注完成后统一重排图片编号
 
 标注时图片名往往五花八门（手机导出、截图、爬取的乱码名），训练前统一重排成 `前缀_分集_序号`：
 
@@ -847,7 +933,7 @@ dstool rename-yolo -src ./full_yolo -prefix six-axis -inplace
 
 重命名后 `rename_map.txt` 里保存了新旧文件名对照，需要回退时按表改回即可。
 
-### 场景 8：把大图裁成统一小图训练
+### 场景 9：把大图裁成统一小图训练
 
 图片分辨率很高、目标只占一小块时，按目标裁剪能让目标成为画面主体：
 
@@ -935,8 +1021,9 @@ dstool/
 │       ├── json2yolo.py     # LabelMe JSON → YOLO txt
 │       ├── voc2yolo.py      # VOC XML → YOLO txt
 │       ├── json2mask.py     # LabelMe JSON → Pixel Mask PNG
-│       ├── merge_yolo.py    # 合并 YOLO 数据集（智能目录检测）
-│       ├── merge_voc.py     # 合并 VOC 数据集（智能目录检测）
+│       ├── merge_yolo.py    # 合并 YOLO 数据集的 train/val/test 分集
+│       ├── merge_voc.py     # 合并 VOC 数据集的 train/val/test 分集
+│       ├── merge_datasets.py  # 合并多个不同类别的 YOLO 数据集（类别并集）
 │       ├── rename_yolo.py   # YOLO 数据集重命名（图片 + 标注同步）
 │       └── crop_dataset.py  # 按目标裁剪为统一尺寸（YOLO / VOC）
 └── test_data/

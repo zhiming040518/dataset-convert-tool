@@ -289,6 +289,115 @@ def _cmd_merge_voc(args):
     print(f"  合计: {result['total_xml']} 个 XML, {result['total_images']} 张图片")
 
 
+def _parse_dataset_paths(text: str):
+    """把交互输入拆成多个路径
+
+    整行本身是有效目录时按单个路径处理，避免误拆路径中的逗号；
+    否则按逗号 / 分号分隔。支持从资源管理器拖入带引号的路径。
+    """
+    text = text.strip().strip('"').strip("'")
+    if os.path.isdir(os.path.expanduser(text)):
+        return [text]
+
+    parts = text.replace(";", ",").split(",")
+    return [part.strip().strip('"').strip("'")
+            for part in parts if part.strip()]
+
+
+def _prompt_dataset_dirs():
+    """交互式收集要合并的数据集目录"""
+    dataset_dirs = []
+    seen = set()
+
+    while True:
+        prompt = (f"请输入第 {len(dataset_dirs) + 1} 个数据集路径 "
+                  f"(留空结束，可一次输入多个用逗号分隔): ")
+        line = input(prompt).strip()
+        if not line:
+            break
+
+        for raw in _parse_dataset_paths(line):
+            path = os.path.abspath(os.path.expanduser(raw))
+            if not os.path.isdir(path):
+                print(f"  路径不存在或不是文件夹，已跳过: {path}")
+                continue
+            key = os.path.normcase(os.path.realpath(path))
+            if key in seen:
+                print(f"  重复路径，已跳过: {path}")
+                continue
+            seen.add(key)
+            dataset_dirs.append(path)
+
+    if not dataset_dirs:
+        print("错误: 至少需要一个有效的数据集目录")
+    return dataset_dirs
+
+
+def _default_merged_output(first_path: str) -> str:
+    """输出目录默认放在第一个数据集同级"""
+    first = os.path.abspath(os.path.expanduser(
+        str(first_path).strip().strip('"')))
+    parent = os.path.dirname(first)
+    if not parent or parent == first:
+        parent = os.getcwd()
+    return os.path.join(parent, "merged_dataset")
+
+
+def _cmd_merge_datasets(args):
+    """merge-datasets 命令处理"""
+    from dstool.converters.merge_datasets import convert_merge_datasets
+
+    has_args = bool(args.src or args.output)
+
+    if not has_args:
+        # 纯交互模式
+        print("合并多个不同类别的 YOLO 数据集（类别取并集）\n")
+        dataset_dirs = _prompt_dataset_dirs()
+        if not dataset_dirs:
+            return
+
+        default_output = _default_merged_output(dataset_dirs[0])
+        output = _get_input_path(
+            f"请输入输出路径 (留空使用 {default_output}): ",
+            default_output
+        )
+    else:
+        # 参数模式
+        if not args.src:
+            print("错误: 参数模式需要通过 -src 提供至少一个数据集目录")
+            print("  示例: dstool merge-datasets -src ./cat_set ./dog_set "
+                  "-output ./merged")
+            return
+
+        dataset_dirs = [path for group in args.src for path in group
+                        if str(path).strip()]
+        if not dataset_dirs:
+            print("错误: -src 不能为空")
+            return
+
+        if args.output:
+            output = os.path.abspath(args.output)
+        else:
+            output = _default_merged_output(dataset_dirs[0])
+
+    print(f"\n输出路径: {output}\n")
+    result = convert_merge_datasets(dataset_dirs, output)
+    if result.get("error"):
+        return
+
+    print(f"  合并类别 ({len(result['classes'])} 类): "
+          f"{', '.join(result['classes']) if result['classes'] else '无'}")
+    if result["unlabeled"]:
+        print(f"  无标注图片: {result['unlabeled']} 张")
+    if result["orphan_labels"]:
+        print(f"  孤立标注（无对应图片，未复制）: "
+              f"{result['orphan_labels']} 个")
+    if result["invalid_label_lines"]:
+        print(f"  跳过无法解析的标注行: {result['invalid_label_lines']} 行")
+    if result["merge_map"]:
+        print(f"  合并映射表: {result['merge_map']}")
+
+
 def _cmd_rename_yolo(args):
     """rename-yolo 命令处理"""
     from dstool.converters.rename_yolo import convert_rename_yolo, sanitize_prefix
@@ -535,6 +644,7 @@ def main():
   dstool json2mask -src ./labels -output ./masks
   dstool merge-yolo -train ./train_set -val ./val_set -test ./test_set -output ./full_yolo
   dstool merge-voc  -train ./train_voc -val ./val_voc -test ./test_voc -output ./full_voc
+  dstool merge-datasets -src ./cat_set ./dog_set ./bird_set -output ./merged
   dstool rename-yolo -src ./full_yolo -prefix six-axis -inplace
   dstool crop-dataset -src ./full_yolo -prefix six-axis -output ./cropped
         """),
@@ -612,6 +722,26 @@ def main():
     p_merge_voc.add_argument("-test", type=str, help="测试集目录路径（VOC 格式）")
     p_merge_voc.add_argument("-output", type=str, help="输出目录路径")
 
+    # ---- merge-datasets ----
+    p_merge_ds = subparsers.add_parser(
+        "merge-datasets",
+        help="合并多个不同类别的 YOLO 数据集为一个多类别数据集",
+        description="将多个独立 YOLO 数据集按类别并集合并：同名类别映射到同一个 class_id，"
+                    "不同名类别依次分配新的 class_id；图片重名时自动加数据集前缀。",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=textwrap.dedent("""\
+        示例:
+          dstool merge-datasets
+          dstool merge-datasets -src ./cat_set ./dog_set -output ./merged
+          dstool merge-datasets -src ./cat_set -src ./dog_set -output ./merged
+        """),
+    )
+    p_merge_ds.add_argument(
+        "-src", nargs="+", action="append", type=str,
+        help="要合并的 YOLO 数据集目录，可提供多个（可重复 -src）",
+    )
+    p_merge_ds.add_argument("-output", type=str, help="输出目录路径")
+
     # ---- rename-yolo ----
     p_rename_yolo = subparsers.add_parser(
         "rename-yolo",
@@ -687,6 +817,7 @@ def main():
         "json2mask": _cmd_json2mask,
         "merge-yolo": _cmd_merge_yolo,
         "merge-voc": _cmd_merge_voc,
+        "merge-datasets": _cmd_merge_datasets,
         "rename-yolo": _cmd_rename_yolo,
         "crop-dataset": _cmd_crop_dataset,
         "crop": _cmd_crop_dataset,
