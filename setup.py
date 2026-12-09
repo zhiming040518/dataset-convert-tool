@@ -9,12 +9,13 @@ setup(
     author="dstool",
     license="MIT",
     python_requires=">=3.6",
-    packages=find_packages(),
+    packages=find_packages(include=["dstool", "dstool.*"]),
     install_requires=[
         "opencv-python>=4.5.0",
         "pillow>=9.0.0",
         "numpy>=1.20.0",
         "tqdm>=4.60.0",
+        "prompt-toolkit>=3.0.20,<4",
     ],
     entry_points={
         "console_scripts": [

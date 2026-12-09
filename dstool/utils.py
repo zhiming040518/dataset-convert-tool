@@ -2,6 +2,7 @@
 
 import os
 import json
+import math
 import shutil
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
@@ -69,9 +70,18 @@ def load_labelme_json(json_path: str) -> Optional[Dict]:
     try:
         with open(json_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        # 验证基本结构
+        # 验证基本结构，避免单个损坏文件中断整批转换。
+        if not isinstance(data, dict):
+            print(f"  警告: {json_path} 不是 JSON 对象，跳过")
+            return None
         if "shapes" not in data:
             print(f"  警告: {json_path} 缺少 'shapes' 字段，跳过")
+            return None
+        if not isinstance(data["shapes"], list):
+            print(f"  警告: {json_path} 的 'shapes' 必须是列表，跳过")
+            return None
+        if data.get("imagePath") is not None and not isinstance(data["imagePath"], str):
+            print(f"  警告: {json_path} 的 'imagePath' 必须是字符串，跳过")
             return None
         if "imageHeight" not in data or "imageWidth" not in data:
             print(f"  警告: {json_path} 缺少图像尺寸信息，跳过")
@@ -95,12 +105,14 @@ def get_image_path_from_json(json_path: str, json_data: Dict, source_dir: str) -
     Returns:
         图片文件路径，找不到返回 None
     """
-    image_name = json_data.get("imagePath", "")
-    if not image_name:
+    image_name = json_data.get("imagePath") or ""
+    if not isinstance(image_name, str) or not image_name:
         return None
 
+    image_name = image_name.replace("\\", os.sep).replace("/", os.sep)
     json_dir = os.path.dirname(json_path)
     base = os.path.basename(image_name)
+    img_extensions = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".webp"}
 
     # 阶段1：精确候选路径匹配
     candidates = [
@@ -119,41 +131,33 @@ def get_image_path_from_json(json_path: str, json_data: Dict, source_dir: str) -
         os.path.join(json_dir, "images", image_name),
         os.path.join(json_dir, "images", base),
     ]
+    # 允许单独指定标注目录时的常见同级图片目录，但不递归扫描上级。
+    for parent in dict.fromkeys((os.path.dirname(json_dir), os.path.dirname(source_dir))):
+        for directory in ("images", "JPEGImages"):
+            candidates.append(os.path.join(parent, directory, base))
 
     for path in candidates:
-        if os.path.isfile(path):
+        if os.path.splitext(path)[1].lower() in img_extensions and os.path.isfile(path):
             return path
 
-    # 阶段2：在源目录及上级目录下递归搜索（按文件名匹配）
-    img_extensions = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".webp"}
+    # 阶段2：只在源数据集内部递归搜索，避免误取其它数据集的同名图。
     base_no_ext = os.path.splitext(base)[0].lower()
-
-    # 构建搜索根目录列表：源目录 + 源目录的上级（最多3级）
-    search_roots = [source_dir]
-    parent = os.path.dirname(source_dir)
-    for _ in range(3):
-        if os.path.isdir(parent):
-            search_roots.append(parent)
-            parent = os.path.dirname(parent)
-        else:
-            break
-
-    for search_root in search_roots:
-        for root, _, files in os.walk(search_root):
-            for f in files:
-                # 精确匹配文件名
-                if f == base:
-                    return os.path.join(root, f)
-                # 忽略大小写匹配
-                f_lower = f.lower()
-                name_lower = base.lower()
-                if f_lower == name_lower:
-                    return os.path.join(root, f)
-                # 同名但不同扩展名
-                f_no_ext = os.path.splitext(f)[0].lower()
-                f_ext = os.path.splitext(f)[1].lower()
-                if f_no_ext == base_no_ext and f_ext in img_extensions:
-                    return os.path.join(root, f)
+    exact = []
+    fallback = []
+    for root, directories, files in os.walk(source_dir):
+        directories.sort()
+        for filename in sorted(files):
+            stem, ext = os.path.splitext(filename)
+            if ext.lower() not in img_extensions:
+                continue
+            if filename.lower() == base.lower():
+                exact.append(os.path.join(root, filename))
+            if stem.lower() == base_no_ext:
+                fallback.append(os.path.join(root, filename))
+    if exact:
+        return exact[0] if len(exact) == 1 else None
+    if len(fallback) == 1:
+        return fallback[0]
 
     return None
 
@@ -170,7 +174,9 @@ def collect_class_names(all_data: List[Tuple[str, Dict]]) -> List[str]:
     classes = set()
     for _, data in all_data:
         for shape in data.get("shapes", []):
-            label = shape.get("label", "").strip()
+            if not isinstance(shape, dict) or not isinstance(shape.get("label"), str):
+                continue
+            label = shape["label"].strip()
             if label:
                 classes.add(label)
     return sorted(classes)
@@ -190,17 +196,26 @@ def shapes_to_bboxes(shapes: List[Dict]) -> List[Dict]:
     """
     bboxes = []
     for shape in shapes:
-        label = shape.get("label", "").strip()
+        if not isinstance(shape, dict) or not isinstance(shape.get("label"), str):
+            continue
+        label = shape["label"].strip()
         if not label:
             continue
 
         shape_type = shape.get("shape_type", "rectangle")
         points = shape.get("points", [])
 
-        if len(points) < 2 and shape_type != "circle":
+        if not isinstance(points, (list, tuple)) or len(points) < 2:
             continue
-
-        xmin, ymin, xmax, ymax = _compute_bbox(points, shape_type)
+        try:
+            points = [(float(point[0]), float(point[1])) for point in points]
+            if not all(math.isfinite(value) for point in points for value in point):
+                continue
+            xmin, ymin, xmax, ymax = _compute_bbox(points, shape_type)
+            if not all(math.isfinite(value) for value in (xmin, ymin, xmax, ymax)):
+                continue
+        except (TypeError, ValueError, IndexError, KeyError, OverflowError):
+            continue
 
         if xmax > xmin and ymax > ymin:
             bboxes.append({
@@ -240,12 +255,7 @@ def _compute_bbox(points: List[List[float]], shape_type: str) -> Tuple[float, fl
         # circle: 第一个点是圆心，从第一个点到第二个点的距离为半径
         # 实际上 LabelMe 的 circle 通常只存储中心点和边缘一点
         cx, cy = points[0]
-        if len(points) >= 2:
-            rx = abs(points[1][0] - cx)
-            ry = abs(points[1][1] - cy)
-            r = max(rx, ry)
-        else:
-            r = 10  # 默认半径
+        r = math.hypot(points[1][0] - cx, points[1][1] - cy)
         return cx - r, cy - r, cx + r, cy + r
 
     else:
@@ -266,8 +276,13 @@ def yolo_bbox(xmin: int, ymin: int, xmax: int, ymax: int,
     Returns:
         (cx, cy, w, h) 归一化到 0~1
     """
-    w = (xmax - xmin) / img_width
-    h = (ymax - ymin) / img_height
+    # 先裁剪像素边界再归一化；单独裁剪中心和宽高会改变实际框的位置。
+    xmin = max(0.0, min(float(img_width), xmin))
+    xmax = max(0.0, min(float(img_width), xmax))
+    ymin = max(0.0, min(float(img_height), ymin))
+    ymax = max(0.0, min(float(img_height), ymax))
+    w = max(0.0, xmax - xmin) / img_width
+    h = max(0.0, ymax - ymin) / img_height
     cx = (xmin + xmax) / 2.0 / img_width
     cy = (ymin + ymax) / 2.0 / img_height
 

@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Tuple
 
 from dstool.utils import make_output_dir
@@ -103,6 +104,8 @@ def convert_merge_voc(
     """合并训练/验证/测试三个 VOC 数据集为一个完整数据集
 
     每个输入目录应为 VOC 格式（含 Annotations/、JPEGImages/）。
+    保留各分集清单，全集另存为 ImageSets/Main/all.txt；
+    主干名冲突时为后来者加分集名前缀，并同步 XML 中的图片引用。
 
     Args:
         train_dir: 训练集目录（可选）
@@ -136,6 +139,13 @@ def convert_merge_voc(
     stats: Dict[str, Dict] = {}
     total_xml = 0
     total_images = 0
+    # 所有分集共用同一个 Annotations/JPEGImages 目录，主干名必须全局唯一。
+    used_stems = {
+        os.path.splitext(name)[0].casefold()
+        for directory in (ann_dir, jpeg_dir)
+        for name in os.listdir(directory)
+        if os.path.isfile(os.path.join(directory, name))
+    }
     for split_name, src_dir in active_splits:
         src_ann, src_jpeg = _resolve_voc_dirs(src_dir)
 
@@ -151,24 +161,48 @@ def convert_merge_voc(
                 if e.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".webp"}:
                     src_img_index[n] = e
 
+        image_copies = []
         for xml_file in xml_files:
             base = os.path.splitext(xml_file)[0]
 
-            # 复制 XML
-            dst_xml_name = xml_file
             dst_base = base
-            dst_xml_path = os.path.join(ann_dir, dst_xml_name)
-            if not os.path.exists(dst_xml_path):
-                shutil.copy2(os.path.join(src_ann, xml_file), dst_xml_path)
+            if dst_base.casefold() in used_stems:
+                dst_base = f"{split_name}_{base}"
+                suffix = 2
+                while dst_base.casefold() in used_stems:
+                    dst_base = f"{split_name}_{base}_{suffix}"
+                    suffix += 1
+            used_stems.add(dst_base.casefold())
+            dst_xml_path = os.path.join(ann_dir, dst_base + ".xml")
+            source_xml = os.path.join(src_ann, xml_file)
+            if dst_base != base:
+                # 重命名必须同步更新 XML 中引用的图片文件名。
+                try:
+                    tree = ET.parse(source_xml)
+                except (ET.ParseError, OSError) as exc:
+                    print(f"  警告: 无法重命名损坏的 XML，已跳过 {source_xml}: {exc}")
+                    continue
+                root = tree.getroot()
+                filename = root.find("filename")
+                if filename is None:
+                    filename = ET.SubElement(root, "filename")
+                ext = src_img_index.get(base) or os.path.splitext(filename.text or "")[1] or ".jpg"
+                filename.text = dst_base + ext
+                path = root.find("path")
+                if path is not None:
+                    path.text = os.path.join(jpeg_dir, dst_base + ext)
+                tree.write(dst_xml_path, encoding="utf-8", xml_declaration=True)
+            else:
+                shutil.copy2(source_xml, dst_xml_path)
             file_names.append(dst_base)
+            image_copies.append((base, dst_base))
 
         # 复制图片：根据 file_names 从源目录匹配
         img_count = 0
         img_exts = [".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".webp"]
-        for fn in file_names:
+        for orig_fn, fn in image_copies:
             dst_img_path = None
             # 先在索引中精确匹配
-            orig_fn = fn
             if orig_fn in src_img_index:
                 ext = src_img_index[orig_fn]
                 dst_img_path = os.path.join(jpeg_dir, fn + ext)
@@ -190,12 +224,12 @@ def convert_merge_voc(
         with open(txt_path, "w", encoding="utf-8") as f:
             f.write("\n".join(file_names) + "\n")
 
-        stats[split_name] = {"xml": len(xml_files), "images": img_count}
-        total_xml += len(xml_files)
+        stats[split_name] = {"xml": len(file_names), "images": img_count}
+        total_xml += len(file_names)
         total_images += img_count
-        print(f"  [{split_name}] {len(xml_files)} 个 XML, {img_count} 张图片")
+        print(f"  [{split_name}] {len(file_names)} 个 XML, {img_count} 张图片")
 
-    # 生成 train.txt（汇总所有分集的文件名，供兼容旧脚本使用）
+    # 单独写出全集；train.txt 必须保持训练集成员，不能混入验证/测试集。
     all_names = []
     for split_name, _ in active_splits:
         txt_path = os.path.join(sets_dir, f"{split_name}.txt")
@@ -203,7 +237,7 @@ def convert_merge_voc(
             with open(txt_path, "r", encoding="utf-8") as f:
                 all_names.extend(line.strip() for line in f if line.strip())
     if all_names:
-        with open(os.path.join(sets_dir, "train.txt"), "w", encoding="utf-8") as f:
+        with open(os.path.join(sets_dir, "all.txt"), "w", encoding="utf-8") as f:
             f.write("\n".join(all_names) + "\n")
 
     print(f"\n[OK] 合并完成！数据集已保存至: {output_dir}")

@@ -28,6 +28,7 @@ Thumbs.db
 
 # Test outputs
 test_data/output_*/
+.local/
 
 # Jupyter
 .ipynb_checkpoints/

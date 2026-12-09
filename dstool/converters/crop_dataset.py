@@ -835,9 +835,11 @@ def _write_yolo_meta(output_dir: str, classes: List[str],
         f.write("# YOLO 数据集配置文件\n")
         f.write("# 由 dstool crop-dataset 自动生成\n\n")
         f.write(f"path: {os.path.abspath(output_dir).replace(os.sep, '/')}\n")
-        for token in ("train", "val", "test"):
-            suffix = f"/{token}" if token in tokens else ""
-            f.write(f"{token}: images{suffix}\n")
+        if None in tokens:
+            f.write("train: images\nval: images\n")
+        else:
+            for token in tokens:
+                f.write(f"{token}: images/{token}\n")
         f.write(f"\nnc: {len(classes)}\n")
         if classes:
             f.write("names:\n")
@@ -955,12 +957,14 @@ def convert_crop_dataset(
     if is_voc:
         classes = _collect_voc_classes(splits)
     else:
-        collected: List[str] = []
-        for split in splits:
-            for name in _get_dataset_classes(src_dir, split.labels_dir):
-                if name not in collected:
-                    collected.append(name)
-        classes = sorted(collected)
+        # YOLO class_id 由类别表的行号定义，排序会悄悄更改每个 ID 的含义。
+        classes = _get_dataset_classes(src_dir)
+        if not classes:
+            # 无类别表时，各分集均按最大 ID 推断 class_0...；取最长表即可。
+            for split in splits:
+                inferred = _get_dataset_classes(src_dir, split.labels_dir)
+                if len(inferred) > len(classes):
+                    classes = inferred
 
     class_colors = get_class_colors(classes)
     make_output_dir(output_dir)

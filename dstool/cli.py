@@ -6,31 +6,39 @@ import sys
 import textwrap
 from typing import Optional, Tuple
 
+from dstool.interactive import normalize_path, read_input
+
 # Windows 终端编码兼容处理
 if sys.platform == "win32":
     try:
+        sys.stdin.reconfigure(encoding="utf-8")
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
 
 
+def _absolute_path(value: str) -> str:
+    """Normalize pasted paths before resolving them against the working directory."""
+    return os.path.abspath(normalize_path(value))
+
+
 def _get_input_path(prompt: str, default: str) -> str:
     """交互式获取输入路径"""
-    user_input = input(prompt).strip()
+    user_input = read_input(prompt, is_path=True).strip()
     if not user_input:
         if not default:
             return ""
-        return os.path.abspath(default)
-    return os.path.abspath(user_input)
+        return _absolute_path(default)
+    return _absolute_path(user_input)
 
 
 def _get_output_path(prompt: str, default: str) -> str:
     """交互式获取输出路径"""
-    user_input = input(prompt).strip()
+    user_input = read_input(prompt, is_path=True).strip()
     if not user_input:
-        return os.path.abspath(default)
-    return os.path.abspath(user_input)
+        return _absolute_path(default)
+    return _absolute_path(user_input)
 
 
 def _get_size(prompt: str, default: int):
@@ -39,7 +47,7 @@ def _get_size(prompt: str, default: int):
     Returns:
         原样返回用户输入（由 convert_crop_dataset 统一解析），空输入返回默认值
     """
-    user_input = input(prompt).strip()
+    user_input = read_input(prompt).strip()
     if not user_input:
         return default
 
@@ -54,7 +62,7 @@ def _get_size(prompt: str, default: int):
 
 def _get_int(prompt: str, default: int) -> int:
     """交互式获取正整数输入"""
-    user_input = input(prompt).strip()
+    user_input = read_input(prompt).strip()
     if not user_input:
         return default
     try:
@@ -89,7 +97,7 @@ def _resolve_paths(src: Optional[str], output: Optional[str],
     """
     # 解析源路径：-src 未给则进入交互模式
     if src:
-        source_dir = os.path.abspath(src)
+        source_dir = _absolute_path(src)
     else:
         source_dir = _get_input_path(src_prompt, os.getcwd())
 
@@ -103,7 +111,7 @@ def _resolve_paths(src: Optional[str], output: Optional[str],
 
     # 解析输出路径
     if output:
-        output_dir = os.path.abspath(output)
+        output_dir = _absolute_path(output)
     else:
         output_dir = _get_output_path(
             f"请输入输出路径 (留空使用 {output_default}): ",
@@ -134,19 +142,45 @@ def _cmd_json2voc(args):
 def _cmd_json2yolo(args):
     """json2yolo 命令处理"""
     from dstool.converters.json2yolo import convert_json2yolo
+    split = args.split
+    interactive = args.src is None and args.output is None
+    if args.ratios is not None and split is not True:
+        raise SystemExit("错误: --ratios 需要同时提供 --split")
     src, out = _resolve_paths(
         args.src, args.output,
         "请输入包含JSON文件的路径 (留空使用当前目录): ",
         "YOLO_dataset"
     )
+    if split is None and interactive:
+        while True:
+            answer = read_input("是否划分训练/验证/测试集？[y/N] (默认比例 8:1:1): ").strip().lower()
+            if answer in ("", "n", "no", "否", "2", "0"):
+                split = False
+                break
+            if answer in ("y", "yes", "是", "1"):
+                split = True
+                break
+            print("  请输入 y 或 n")
+    split = bool(split)
     print(f"\n源路径:   {src}")
     print(f"输出路径: {out}\n")
-    result = convert_json2yolo(src, out)
+    print("数据集划分: " + ("开启" if split else "关闭"))
+    try:
+        result = convert_json2yolo(src, out, split=split,
+                                  ratios=args.ratios or (0.8, 0.1, 0.1), seed=args.seed)
+    except (ValueError, OSError) as exc:
+        raise SystemExit("错误: " + str(exc))
+    if result.get("error"):
+        raise SystemExit("错误: " + result["error"])
     print(f"\n[OK] 转换完成！数据集已保存至: {os.path.abspath(out)}")
     print(f"  共处理 {result['total']} 个JSON文件，{result['objects']} 个标注对象")
     print(f"  复制了 {result.get('copied_images', 0)} 张图片")
     print(f"  生成了 {result.get('visualizations', 0)} 张可视化图")
     print(f"  类别 ({len(result['classes'])} 类): {', '.join(result['classes']) if result['classes'] else '无'}")
+    if result["splits"]:
+        print("  分集: " + ", ".join(f"{name}={count}" for name, count in result["splits"].items()))
+    if result["missing_images"] or result["skipped"]:
+        print(f"  缺图 {result['missing_images']} 个，跳过 {result['skipped']} 个文件")
 
 
 def _cmd_voc2yolo(args):
@@ -208,9 +242,9 @@ def _cmd_merge_yolo(args):
         test_dir = src_test if src_test else None
     else:
         # 参数模式
-        train_dir = os.path.abspath(args.train) if args.train else None
-        val_dir = os.path.abspath(args.val) if args.val else None
-        test_dir = os.path.abspath(args.test) if args.test else None
+        train_dir = _absolute_path(args.train) if args.train else None
+        val_dir = _absolute_path(args.val) if args.val else None
+        test_dir = _absolute_path(args.test) if args.test else None
 
     if not train_dir and not val_dir and not test_dir:
         print("错误: 至少需要提供一个输入目录 (-train / -val / -test)")
@@ -227,7 +261,7 @@ def _cmd_merge_yolo(args):
         )
     else:
         if args.output:
-            output = os.path.abspath(args.output)
+            output = _absolute_path(args.output)
         else:
             output = default_output
 
@@ -256,9 +290,9 @@ def _cmd_merge_voc(args):
         val_dir = src_val if src_val else None
         test_dir = src_test if src_test else None
     else:
-        train_dir = os.path.abspath(args.train) if args.train else None
-        val_dir = os.path.abspath(args.val) if args.val else None
-        test_dir = os.path.abspath(args.test) if args.test else None
+        train_dir = _absolute_path(args.train) if args.train else None
+        val_dir = _absolute_path(args.val) if args.val else None
+        test_dir = _absolute_path(args.test) if args.test else None
 
     if not train_dir and not val_dir and not test_dir:
         print("错误: 至少需要提供一个输入目录 (-train / -val / -test)")
@@ -275,7 +309,7 @@ def _cmd_merge_voc(args):
         )
     else:
         if args.output:
-            output = os.path.abspath(args.output)
+            output = _absolute_path(args.output)
         else:
             output = default_output
 
@@ -312,12 +346,12 @@ def _prompt_dataset_dirs():
     while True:
         prompt = (f"请输入第 {len(dataset_dirs) + 1} 个数据集路径 "
                   f"(留空结束，可一次输入多个用逗号分隔): ")
-        line = input(prompt).strip()
+        line = read_input(prompt, is_path=True).strip()
         if not line:
             break
 
         for raw in _parse_dataset_paths(line):
-            path = os.path.abspath(os.path.expanduser(raw))
+            path = _absolute_path(raw)
             if not os.path.isdir(path):
                 print(f"  路径不存在或不是文件夹，已跳过: {path}")
                 continue
@@ -335,8 +369,7 @@ def _prompt_dataset_dirs():
 
 def _default_merged_output(first_path: str) -> str:
     """输出目录默认放在第一个数据集同级"""
-    first = os.path.abspath(os.path.expanduser(
-        str(first_path).strip().strip('"')))
+    first = _absolute_path(first_path)
     parent = os.path.dirname(first)
     if not parent or parent == first:
         parent = os.getcwd()
@@ -376,7 +409,7 @@ def _cmd_merge_datasets(args):
             return
 
         if args.output:
-            output = os.path.abspath(args.output)
+            output = _absolute_path(args.output)
         else:
             output = _default_merged_output(dataset_dirs[0])
 
@@ -411,14 +444,14 @@ def _cmd_rename_yolo(args):
         print("请选择操作方式:")
         print("  [1] 复制到新目录（保留原数据集）")
         print("  [2] 原地重命名（直接修改原数据集）")
-        mode = input("请选择 (1/2，留空使用 1): ").strip()
+        mode = read_input("请选择 (1/2，留空使用 1): ").strip()
         inplace = mode == "2"
 
         src_dir = _get_input_path("请输入数据集路径 (留空使用当前目录): ", os.getcwd())
 
         prefix = ""
         while not prefix:
-            prefix = sanitize_prefix(input("请输入新文件名前缀 (如 six-axis): "))
+            prefix = sanitize_prefix(read_input("请输入新文件名前缀 (如 six-axis): "))
             if not prefix:
                 print("  前缀不能为空且不能只包含非法字符，请重新输入")
 
@@ -446,13 +479,13 @@ def _cmd_rename_yolo(args):
             print("错误: -output 与 -inplace 不能同时使用")
             return
 
-        src_dir = os.path.abspath(args.src)
+        src_dir = _absolute_path(args.src)
         prefix = sanitize_prefix(args.prefix)
         inplace = bool(args.inplace)
         if inplace:
             output_dir = None
         elif args.output:
-            output_dir = os.path.abspath(args.output)
+            output_dir = _absolute_path(args.output)
         else:
             output_dir = os.path.join(
                 os.path.dirname(src_dir),
@@ -527,7 +560,7 @@ def _cmd_crop_dataset(args):
 
         prefix = ""
         while not prefix:
-            prefix = sanitize_prefix(input("请输入新文件名前缀 (如 six-axis): "))
+            prefix = sanitize_prefix(read_input("请输入新文件名前缀 (如 six-axis): "))
             if not prefix:
                 print("  前缀不能为空且不能只包含非法字符，请重新输入")
 
@@ -535,7 +568,7 @@ def _cmd_crop_dataset(args):
                          f"也可输入 640x480: ", DEFAULT_SIZE)
         start = _get_int("请输入起始序号 (留空使用 1): ", 1)
         digits = _get_int("请输入序号位数 (留空使用 4): ", 4)
-        visualizations = input(
+        visualizations = read_input(
             "是否生成可视化图? [1] 是  [2] 否 (留空使用 1): "
         ).strip() != "2"
         quality = 95
@@ -549,8 +582,8 @@ def _cmd_crop_dataset(args):
             print("  示例: dstool crop-dataset -src ./dataset -prefix six-axis -output ./cropped")
             return
 
-        src_dir = os.path.abspath(args.src)
-        output_dir = os.path.abspath(args.output) if args.output else os.path.join(
+        src_dir = _absolute_path(args.src)
+        output_dir = _absolute_path(args.output) if args.output else os.path.join(
             os.path.dirname(src_dir),
             os.path.basename(src_dir) + output_suffix
         )
@@ -673,6 +706,16 @@ def main():
     )
     p_json2yolo.add_argument("-src", type=str, help="包含 JSON 文件的源目录路径")
     p_json2yolo.add_argument("-output", type=str, help="输出目录路径")
+    split_group = p_json2yolo.add_mutually_exclusive_group()
+    split_group.add_argument("--split", "-split", action="store_true", default=None,
+                             help="划分训练/验证/测试集（默认比例 8:1:1）")
+    split_group.add_argument("--no-split", "-no-split", action="store_false", dest="split",
+                             help="仅转换，不划分（命令行模式默认行为）")
+    p_json2yolo.add_argument("--ratios", "-ratios", nargs=3, type=float,
+                             metavar=("TRAIN", "VAL", "TEST"),
+                             help="划分比例，总和为 1；需配合 --split，默认 0.8 0.1 0.1")
+    p_json2yolo.add_argument("--seed", "-seed", type=int, default=42,
+                             help="随机种子（默认 42），用于复现相同划分")
 
     # ---- voc2yolo / VOC2yolo ----
     p_voc2yolo = subparsers.add_parser(

@@ -100,7 +100,7 @@ pip install -e .
 
 ---
 
-以上所有方式都会**自动安装依赖**：`opencv-python`、`pillow`、`numpy`、`tqdm`。
+以上所有方式都会**自动安装依赖**：`opencv-python`、`pillow`、`numpy`、`tqdm`、`prompt-toolkit`。更新本地源码后请重新执行 `pip install -e .`，以安装新增的输入编辑依赖。
 
 ---
 
@@ -116,6 +116,8 @@ dstool json2voc -h        # 查看某个命令的详细帮助
 ### 基本用法
 
 dstool 支持两种使用方式：**交互模式**（无参数，按提示操作）和**命令行模式**（直接传参）。
+
+交互提示支持 **←/→ 移动光标、Home/End 跳到行首/行尾、↑/↓ 调用本次运行的历史输入**；路径输入还支持 **Tab 补全**。支持中文、空格、拖入或粘贴的带引号路径，以及 `~` 家目录。历史仅保存在内存中。使用管道或重定向输入时自动使用普通逐行输入。
 
 ```bash
 # 命令行模式（推荐自动化脚本使用）
@@ -213,14 +215,43 @@ VOCdevkit/
 将 LabelMe 格式的 JSON 标注文件转换为 YOLO 格式的 txt 标注文件。
 
 ```bash
+# 只转换，保持原来的平铺结构（参数模式默认不划分）
 dstool json2yolo -src ./json_labels -output ./YOLO_dataset
+dstool json2yolo -src ./json_labels -output ./YOLO_dataset --no-split
+
+# 划分为训练/验证/测试集，默认 8:1:1
+dstool json2yolo -src ./json_labels -output ./YOLO_split --split
+
+# 自定义比例和随机种子；test=0 表示只分训练集与验证集
+dstool json2yolo -src ./json_labels -output ./YOLO_split --split --ratios 0.8 0.2 0 --seed 42
+
+# 提示行模式：输入路径后选择是否划分，直接回车默认不划分
+dstool json2yolo
+# > 请输入包含JSON文件的路径 ...
+# > 请输入输出路径 ...
+# > 是否划分训练/验证/测试集？[y/N] (默认比例 8:1:1): y
 ```
+
+| 参数 | 说明 |
+|------|------|
+| `--split` / `-split` | 开启划分，图片、标签和可视化图同步进入同一分集 |
+| `--no-split` / `-no-split` | 关闭划分；与 `--split` 互斥 |
+| `--ratios TRAIN VAL TEST` | 默认 `0.8 0.1 0.1`，总和为 1，训练/验证比例需大于 0；与 `--split` 同用 |
+| `--seed N` | 随机种子，默认 `42`；相同输入和种子可复现划分 |
+
+已有 `-src` 或 `-output` 参数时，不会额外询问是否划分；未显式开启就只转换。只输入 `dstool json2yolo --split` 时仍会提示输入路径，并直接开启划分。
+
+每个启用的分集至少需要一张有效图片，因此默认三分集至少需要 3 张；两张图片可用 `--ratios 0.8 0.2 0`。整数分配采用最大余数法，并保证启用的分集非空，小数据集的实际比例可能有偏差。划分以图片为单位随机进行；视频连续帧若需按视频隔离，应先按视频组织数据。
 
 **转换逻辑**：
 
 - 自动收集所有类别并按字母排序，分配 class_id（0, 1, 2, ...）
 - bbox 坐标归一化到 [0, 1] 范围
 - 每张图片生成一个同名的 .txt 文件
+- 保留空标注负样本，写出空 `.txt`；无效尺寸、损坏 JSON/图片、标注尺寸与外部图片尺寸不符会警告并跳过
+- 递归输入中同名图片自动添加 `__2` 等后缀，标签同步改名，避免覆盖；多个 JSON 指向同一张图片时会报错，需先合并标注
+- 未划分时兼容仅有标注的转换；划分时缺失图片的样本会警告并跳过，内嵌 `imageData` 图片也支持划分
+- 输出需使用空目录，且不能与源目录相互包含，防止旧文件混入新划分
 
 **归一化公式**：
 
@@ -235,10 +266,28 @@ h  = (ymax - ymin) / image_height
 
 ```
 YOLO_dataset/
+├── images/               # 对应图片（如果存在）
 ├── labels/               # YOLO 标注文件，每张图片一个 .txt
+├── visualizations/       # 标注可视化图
 ├── classes.txt           # 类别名称列表，一行一个
 └── dataset.yaml          # YOLOv5/v8 训练配置文件
 ```
+
+开启 `--split` 后的结构：
+
+```text
+YOLO_split/
+├── images/
+│   ├── train/
+│   ├── val/
+│   └── test/
+├── labels/               # 同样包含 train/val/test，与图片一一对应
+├── visualizations/       # 同样按分集保存
+├── classes.txt           # 所有分集共用同一类别编号
+└── dataset.yaml          # train: images/train，val: images/val，test: images/test
+```
+
+测试集比例为 0 时不生成 `test/` 或 YAML 的 `test` 字段。未划分时保留下面的兼容配置，`train` 与 `val` 都指向 `images`；正式训练和评估前请先划分，避免使用相同图片训练与验证。
 
 **生成的 YOLO txt 示例** (`image001.txt`)：
 
@@ -417,8 +466,11 @@ full_voc/
     └── Main/
         ├── train.txt    # 训练集文件名列表
         ├── val.txt      # 验证集文件名列表
-        └── test.txt     # 测试集文件名列表
+        ├── test.txt     # 测试集文件名列表
+        └── all.txt      # 全集文件名列表，保持 train.txt 只含训练集
 ```
+
+不同分集中出现同名文件时，会为后来者添加 `val_` / `test_` 等分集前缀，并同步图片名、XML 文件名及 XML 内的图片引用，避免覆盖和分集混用。
 
 **终端输出示例**：
 
