@@ -67,7 +67,7 @@ class Json2YoloTests(unittest.TestCase):
     def test_split_is_disjoint_paired_and_reproducible(self):
         for i in range(10):
             self.sample(f"sample{i}", label="bird" if i % 2 else "drone", empty=i == 9)
-        result = self.convert(split=True, seed=17)
+        result = self.convert(split=True, ratios=(0.8, 0.1, 0.1), seed=17)
         self.assertEqual(result["splits"], {"train": 8, "val": 1, "test": 1})
         self.assertEqual(result["classes"], ["bird", "drone"])
         first = {}
@@ -81,7 +81,7 @@ class Json2YoloTests(unittest.TestCase):
         self.assertFalse(first["train"] & first["test"])
         self.assertFalse(first["val"] & first["test"])
         self.out = self.root / "repeat"
-        self.convert(split=True, seed=17)
+        self.convert(split=True, ratios=(8, 1, 1), seed=17)
         for name, expected in first.items():
             self.assertEqual({p.stem for p in (self.out / "images" / name).iterdir()}, expected)
 
@@ -96,7 +96,7 @@ class Json2YoloTests(unittest.TestCase):
     def test_bad_ratios_and_too_few_images_fail_before_writes(self):
         self.sample("a")
         for ratios in ((0.8, 0.1, 0.2), (1, 0, 0), (0.8, -0.1, 0.3),
-                       (float("nan"), 0.1, 0.1), (0.8, 0.2)):
+                       (float("nan"), 0.1, 0.1), (0.8, 0.3), (8,), (8, 2, 0, 0)):
             with self.subTest(ratios=ratios), self.assertRaises(ValueError):
                 self.convert(split=True, ratios=ratios)
             self.assertFalse(self.out.exists())
@@ -184,9 +184,37 @@ class Json2YoloTests(unittest.TestCase):
     def test_cli_interactive_yes_and_invalid_answer_retry(self):
         for name in ("a", "b", "c"):
             self.sample(name)
-        reader = self.invoke([], [str(self.src), str(self.out), "bad", "y"])
-        self.assertEqual(reader.call_count, 4)
-        self.assertTrue((self.out / "images/train").is_dir())
+        reader = self.invoke([], [str(self.src), str(self.out), "bad", "y", "8:0", "1：2"])
+        self.assertEqual(reader.call_count, 6)
+        self.assertEqual(len(list((self.out / "images/val").iterdir())), 2)
+
+    def test_default_and_custom_split_layout(self):
+        for i in range(10):
+            self.sample(f"sample{i}")
+        for index, (options, expected) in enumerate([
+                (["--split"], (8, 2)), (["--ratio", "7：3"], (7, 3)),
+                (["--ratios", "0.6", "0.4"], (6, 4)),
+                (["--split", "--ratios", "7:2:1"], (7, 2, 1)),
+                ([], (8, 2))]):
+            with self.subTest(options=options):
+                out = self.root / f"run{index}"
+                if options:
+                    self.invoke(["-src", str(self.src), "-output", str(out)] + options)
+                else:
+                    self.invoke([], [str(self.src), str(out), "y", ""])
+                yaml = (out / "dataset.yaml").read_text(encoding="utf-8")
+                seen = set()
+                for name, count in zip(("train", "val", "test"), expected):
+                    images = {p.stem for p in (out / "images" / name).iterdir()}
+                    self.assertEqual(len(images), count)
+                    self.assertTrue(seen.isdisjoint(images))
+                    seen.update(images)
+                    self.assertIn(f"{name}: images/{name}", yaml)
+                    for folder in ("labels", "visualizations"):
+                        self.assertEqual(images, {p.stem for p in (out / folder / name).iterdir()})
+                if len(expected) == 2:
+                    self.assertNotIn("test:", yaml)
+                    self.assertFalse((out / "images/test").exists())
 
     def test_cli_interactive_default_no(self):
         self.sample("a")
@@ -205,11 +233,23 @@ class Json2YoloTests(unittest.TestCase):
                      "--ratios", "0.8", "0.2", "0", "--seed", "99"])
         self.assertEqual(len(list((self.out / "images/train").iterdir())), 1)
 
-    def test_cli_conflicting_flags_and_ratio_without_split_fail(self):
+    def test_cli_conflicting_flags_and_invalid_ratio_fail(self):
         with self.assertRaises(SystemExit):
             self.invoke(["--split", "--no-split"])
         with self.assertRaises(SystemExit):
-            self.invoke(["--ratios", "0.8", "0.1", "0.1"])
+            self.invoke(["--no-split", "--ratios", "8:2"])
+        with self.assertRaises(SystemExit):
+            self.invoke(["--ratio", "8::2"])
+
+    def test_legacy_pipe_with_only_paths_keeps_flat_layout(self):
+        self.sample("a")
+        process = subprocess.run([sys.executable, "-m", "dstool", "json2yolo"],
+                                 input=f'{self.src}\n{self.out}\n',
+                                 capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertTrue((self.out / "images/a.png").is_file())
+        self.assertTrue((self.out / "labels/a.txt").is_file())
+        self.assertNotIn("留空使用 8:2", process.stdout)
 
     def test_redirected_stdin_runs_full_interactive_command(self):
         for name in ("a", "b", "c"):

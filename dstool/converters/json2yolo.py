@@ -19,20 +19,33 @@ from dstool.utils import (
 )
 
 
-def _split_counts(total: int, ratios: Sequence[float]):
-    """按最大余数分配样本，并保证每个启用的分集至少有一张图片。"""
+DEFAULT_RATIOS = (0.8, 0.2)
+
+
+def normalize_ratios(ratios):
+    """接受两或三份整数权重、和为 1 的小数或冒号分隔的比例。"""
+    if isinstance(ratios, str):
+        ratios = ratios.replace("：", ":").split(":") if ":" in ratios or "：" in ratios else ratios.split()
     try:
         ratios = tuple(float(value) for value in ratios)
-    except (TypeError, ValueError):
-        raise ValueError("划分比例必须是三个数字（train val test）")
-    if (len(ratios) != 3 or any(not math.isfinite(r) or r < 0 for r in ratios)
-            or not math.isclose(sum(ratios), 1.0, rel_tol=0, abs_tol=1e-6)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("请输入训练、验证和可选的测试比例，例如 8:2 或 7:2:1") from None
+    if len(ratios) == 2:
+        ratios += (0.0,)
+    weight = sum(ratios)
+    if (len(ratios) != 3 or not math.isfinite(weight) or any(r < 0 for r in ratios)
             or ratios[0] <= 0 or ratios[1] <= 0):
-        raise ValueError("划分比例需为非负有限数且总和为 1，train 和 val 必须大于 0")
+        raise ValueError("训练和验证比例必须大于 0，测试比例可省略或为 0，例如 8:2 或 7:2:1")
+    if not all(r.is_integer() for r in ratios) and not math.isclose(weight, 1.0, abs_tol=1e-6):
+        raise ValueError("请使用整数比例（如 8:2）或总和为 1 的小数（如 0.8 0.2）")
+    return tuple(r / weight for r in ratios)
+
+
+def _split_counts(total: int, ratios: Sequence[float]):
+    """按最大余数分配样本，并保证每个启用的分集至少有一张图片。"""
     active = [i for i, ratio in enumerate(ratios) if ratio > 0]
     if total < len(active):
-        raise ValueError("有效图片不足，无法保证每个分集至少一张；"
-                         "请增加图片，或用 --ratios 0.8 0.2 0 关闭测试集")
+        raise ValueError(f"当前比例至少需要 {len(active)} 张有效图片，实际只有 {total} 张")
     exact = [total * ratio / sum(ratios) for ratio in ratios]
     counts = [int(value) for value in exact]
     order = sorted(active, key=lambda i: (-(exact[i] - counts[i]), i))
@@ -65,12 +78,12 @@ def _embedded_image(data):
 
 
 def convert_json2yolo(source_dir: str, output_dir: str, split: bool = False,
-                      ratios: Sequence[float] = (0.8, 0.1, 0.1),
+                      ratios: Sequence[float] = DEFAULT_RATIOS,
                       seed: int = 42) -> Dict[str, Any]:
     """转换 LabelMe 标注，可选按图片随机划分 train/val/test。
 
     split=False 保持 images/、labels/、visualizations/ 平铺结构；
-    split=True 在上述目录内创建 train/、val/、test/（零比例 test 不创建）。
+    split=True 默认按 8:2 创建 train/、val/，第三份比例大于 0 时另建 test/。
     同一 seed 和输入排序产生相同划分，不修改源文件。输出需为空目录，
     且不得与源目录相互包含，避免旧数据混入新分集。
     未划分时保留缺图标注；划分时只使用有图片的样本。
@@ -90,7 +103,7 @@ def convert_json2yolo(source_dir: str, output_dir: str, split: bool = False,
             not os.path.isdir(output_dir) or os.listdir(output_dir)):
         raise ValueError("输出目录必须为空，请使用新目录，避免混入旧数据: " + output_dir)
     if split:
-        _split_counts(3, ratios)
+        ratios = normalize_ratios(ratios)
 
     result = {"total": 0, "objects": 0, "classes": [], "copied_images": 0,
               "visualizations": 0, "missing_images": 0, "skipped": 0,

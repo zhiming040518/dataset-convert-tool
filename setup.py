@@ -4,7 +4,7 @@ from setuptools import setup, find_packages
 
 setup(
     name="dstool",
-    version="1.0.0",
+    version="1.3.0",
     description="数据集格式转换工具库 - 支持 LabelMe JSON、VOC XML、YOLO、像素掩码等格式互转",
     author="dstool",
     license="MIT",

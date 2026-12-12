@@ -219,29 +219,33 @@ VOCdevkit/
 dstool json2yolo -src ./json_labels -output ./YOLO_dataset
 dstool json2yolo -src ./json_labels -output ./YOLO_dataset --no-split
 
-# 划分为训练/验证/测试集，默认 8:1:1
+# 自动划分训练集和验证集，默认 8:2
 dstool json2yolo -src ./json_labels -output ./YOLO_split --split
 
-# 自定义比例和随机种子；test=0 表示只分训练集与验证集
-dstool json2yolo -src ./json_labels -output ./YOLO_split --split --ratios 0.8 0.2 0 --seed 42
+# 自定义训练集和验证集比例，指定比例即开启划分
+dstool json2yolo -src ./json_labels -output ./YOLO_73 --ratio 7:3
+
+# 需要独立测试集时提供第三份比例
+dstool json2yolo -src ./json_labels -output ./YOLO_721 --ratios 7:2:1 --seed 42
 
 # 提示行模式：输入路径后选择是否划分，直接回车默认不划分
 dstool json2yolo
 # > 请输入包含JSON文件的路径 ...
 # > 请输入输出路径 ...
-# > 是否划分训练/验证/测试集？[y/N] (默认比例 8:1:1): y
+# > 是否自动划分数据集？[y/N] (回车不划分): y
+# > 训练:验证[:测试] 比例 (留空使用 8:2，可输入 7:2:1): [回车]
 ```
 
 | 参数 | 说明 |
 |------|------|
 | `--split` / `-split` | 开启划分，图片、标签和可视化图同步进入同一分集 |
 | `--no-split` / `-no-split` | 关闭划分；与 `--split` 互斥 |
-| `--ratios TRAIN VAL TEST` | 默认 `0.8 0.1 0.1`，总和为 1，训练/验证比例需大于 0；与 `--split` 同用 |
+| `--ratio` / `--ratios` | 按训练、验证、可选测试的顺序输入。支持整数权重 `8:2`、`7：3`、`7 2 1` 或总和为 1 的小数 `0.8 0.2`、`0.8 0.1 0.1`。训练和验证比例必须大于 0。与 `--no-split` 互斥。 |
 | `--seed N` | 随机种子，默认 `42`；相同输入和种子可复现划分 |
 
-已有 `-src` 或 `-output` 参数时，不会额外询问是否划分；未显式开启就只转换。只输入 `dstool json2yolo --split` 时仍会提示输入路径，并直接开启划分。
+默认只转换，图片和标签直接放在 `images/` 和 `labels/` 下。命令行传入 `--split` 或指定比例才会划分。交互时直接回车或输入 `n` 会跳过比例提示。只有选择 `y` 后，在比例提示处回车才会使用 8:2。旧脚本通过管道只传入两行路径时也不会划分。
 
-每个启用的分集至少需要一张有效图片，因此默认三分集至少需要 3 张；两张图片可用 `--ratios 0.8 0.2 0`。整数分配采用最大余数法，并保证启用的分集非空，小数据集的实际比例可能有偏差。划分以图片为单位随机进行；视频连续帧若需按视频隔离，应先按视频组织数据。
+默认需要至少 2 张有效图片，启用测试集时至少需要 3 张。程序采用最大余数法分配图片，并保证每个启用的分集至少有一张，小数据集的实际比例可能有偏差。程序按图片随机划分，连续视频帧可能进入不同分集。需要按视频隔离时，请先按视频分组。
 
 **转换逻辑**：
 
@@ -273,21 +277,20 @@ YOLO_dataset/
 └── dataset.yaml          # YOLOv5/v8 训练配置文件
 ```
 
-开启 `--split` 后的结构：
+开启 `--split` 后默认生成以下结构。
 
 ```text
 YOLO_split/
 ├── images/
 │   ├── train/
-│   ├── val/
-│   └── test/
-├── labels/               # 同样包含 train/val/test，与图片一一对应
+│   └── val/
+├── labels/               # 同样包含 train/val，与图片一一对应
 ├── visualizations/       # 同样按分集保存
 ├── classes.txt           # 所有分集共用同一类别编号
-└── dataset.yaml          # train: images/train，val: images/val，test: images/test
+└── dataset.yaml          # train: images/train，val: images/val
 ```
 
-测试集比例为 0 时不生成 `test/` 或 YAML 的 `test` 字段。未划分时保留下面的兼容配置，`train` 与 `val` 都指向 `images`；正式训练和评估前请先划分，避免使用相同图片训练与验证。
+只有第三份比例大于 0 时才会生成 `test/` 和 YAML 的 `test: images/test`。未划分时保留下面的兼容配置，`train` 与 `val` 都指向 `images`。正式训练和评估前请先划分，避免使用相同图片训练与验证。
 
 **生成的 YOLO txt 示例** (`image001.txt`)：
 

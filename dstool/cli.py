@@ -141,11 +141,18 @@ def _cmd_json2voc(args):
 
 def _cmd_json2yolo(args):
     """json2yolo 命令处理"""
-    from dstool.converters.json2yolo import convert_json2yolo
+    from dstool.converters.json2yolo import DEFAULT_RATIOS, convert_json2yolo, normalize_ratios
     split = args.split
+    ratios = DEFAULT_RATIOS
     interactive = args.src is None and args.output is None
-    if args.ratios is not None and split is not True:
-        raise SystemExit("错误: --ratios 需要同时提供 --split")
+    if args.ratios is not None:
+        if split is False:
+            raise SystemExit("错误: --ratios 不能与 --no-split 同用")
+        split = True
+        try:
+            ratios = normalize_ratios(" ".join(args.ratios))
+        except ValueError as exc:
+            raise SystemExit(f"错误: {exc}")
     src, out = _resolve_paths(
         args.src, args.output,
         "请输入包含JSON文件的路径 (留空使用当前目录): ",
@@ -153,7 +160,13 @@ def _cmd_json2yolo(args):
     )
     if split is None and interactive:
         while True:
-            answer = read_input("是否划分训练/验证/测试集？[y/N] (默认比例 8:1:1): ").strip().lower()
+            try:
+                answer = read_input("是否自动划分数据集？[y/N] (回车不划分): ").strip().lower()
+            except EOFError:
+                # 旧脚本可能只传入源路径和输出路径。
+                if sys.stdin.isatty():
+                    raise
+                answer = ""
             if answer in ("", "n", "no", "否", "2", "0"):
                 split = False
                 break
@@ -161,13 +174,25 @@ def _cmd_json2yolo(args):
                 split = True
                 break
             print("  请输入 y 或 n")
+        while split:
+            try:
+                value = read_input("训练:验证[:测试] 比例 (留空使用 8:2，可输入 7:2:1): ").strip()
+                ratios = normalize_ratios(value or DEFAULT_RATIOS)
+                break
+            except EOFError:
+                # 兼容只提供路径和 y 的旧管道脚本。
+                if sys.stdin.isatty():
+                    raise
+                break
+            except ValueError as exc:
+                print(f"  {exc}")
     split = bool(split)
     print(f"\n源路径:   {src}")
     print(f"输出路径: {out}\n")
     print("数据集划分: " + ("开启" if split else "关闭"))
     try:
         result = convert_json2yolo(src, out, split=split,
-                                  ratios=args.ratios or (0.8, 0.1, 0.1), seed=args.seed)
+                                  ratios=ratios, seed=args.seed)
     except (ValueError, OSError) as exc:
         raise SystemExit("错误: " + str(exc))
     if result.get("error"):
@@ -708,12 +733,12 @@ def main():
     p_json2yolo.add_argument("-output", type=str, help="输出目录路径")
     split_group = p_json2yolo.add_mutually_exclusive_group()
     split_group.add_argument("--split", "-split", action="store_true", default=None,
-                             help="划分训练/验证/测试集（默认比例 8:1:1）")
+                             help="自动划分训练集和验证集（默认 8:2）")
     split_group.add_argument("--no-split", "-no-split", action="store_false", dest="split",
                              help="仅转换，不划分（命令行模式默认行为）")
-    p_json2yolo.add_argument("--ratios", "-ratios", nargs=3, type=float,
-                             metavar=("TRAIN", "VAL", "TEST"),
-                             help="划分比例，总和为 1；需配合 --split，默认 0.8 0.1 0.1")
+    p_json2yolo.add_argument("--ratios", "-ratios", "--ratio", "-ratio", nargs="+",
+                             metavar="RATIO",
+                             help="指定比例即开启划分，例如 7:3、7:2:1 或 0.7 0.2 0.1")
     p_json2yolo.add_argument("--seed", "-seed", type=int, default=42,
                              help="随机种子（默认 42），用于复现相同划分")
 
